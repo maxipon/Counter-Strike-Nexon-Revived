@@ -1661,6 +1661,8 @@ struct NavLink
     bool joint = false;   // from a link's end off the mesh to the floor beside it (link_joints.inl)
 };
 static const int LINK_JUMP_FAILS = 2;
+static const int RUNUP_TRIES = 3;        // backing off for a run-up that never comes: after this many, jump at what it has
+static const int UPJUMP_TRIES = 2;       // backing off for a run-up an up jump needs but never gets: after this many, jump anyway
 static std::vector<NavLinkPoint> g_linkPoints;
 static std::vector<NavLink> g_links;
 
@@ -2243,6 +2245,8 @@ struct BotState
     V3 jumpLinkFrom{};  // where it took off
     float linkHoldUntil = 0;     // in the air (or falling) along a link: the path stays till it lands
     float runupUntil = 0;        // backing off for a run-up before a long jump
+    int runupTries = 0;          // how many times it backed off for that run without the speed coming: 3 and it jumps anyway
+    int upjumpTries = 0;         // how many times it backed off for an up jump's run without getting it: UPJUMP_TRIES and it jumps anyway
     float leapAt = 0;            // the last time it did that because the leap would have missed (leap_aim.inl), and how often
     int leapTries = 0;
     bool climbUp = false;
@@ -9273,17 +9277,34 @@ static void NavTraverse(void* bot, BotState& st, float* aim, float& fwd, float& 
             // (what the player had, not what it takes: 253 for the 87 u between Hitchhiking's trains, which 130 go over. There
             // was no room for such a run in a doorway full of people)
             const float rise = wp.z - from.z;
-            if (k.speed > 0.0f && rise < 40.0f)
+            // an up jump also needs a run when its span or its height outruns a standing jump: the player cleared Skyline's
+            // 19 u / +40 u pillar step at 257 u/s, and a bot that walks up to it and jumps misses the narrow top and falls
+            if (upJump && need <= 0.0f)
+            {
+                // what a standing jump covers at this height, and what the span takes beyond that
+                float standReach = (268.0f + sqrtf((std::max)(0.0f, 268.0f * 268.0f - 1600.0f * (std::max)(0.0f, rise)))) / 800.0f * 60.0f;
+                if (abl > standReach || rise > 48.0f) // (48: past a standing jump's 45, only a tucked crouch jump reaches)
+                    need = (std::min)(190.0f, (abl - standReach) / 0.45f); // (the run that makes up the shortfall)
+            }
+            // and what the span actually takes: a drop or a flat jump hangs long enough to cross on a walk. 190 is for
+            // the long flat and up jumps; a drop (128 down to -64 across 112 u) wants far less, and demanding it is
+            // what left bots pacing the lip at 21 u/s against a 190 demand
+            if (rise < 40.0f)
                 need = (std::min)(need, (abl - 16.0f) / ((268.0f + sqrtf(268.0f * 268.0f - 1600.0f * rise)) / 800.0f) * 1.25f);
             if (maxSpeed > 1.0f && need > maxSpeed * 0.9f)
                 need = maxSpeed * 0.9f; // (a heavy gun: as fast as it goes)
-            if (!upJump && need > 0.0f && speed < need && Len2D(ap) < 56.0f && now >= st.runupUntil + 0.6f)
+            if (need > 0.0f && speed < need && Len2D(ap) < 56.0f && now >= st.runupUntil + 0.6f &&
+                (upJump ? st.upjumpTries : st.runupTries) < (upJump ? UPJUMP_TRIES : RUNUP_TRIES))
             {
                 st.runupUntil = now + 0.45f; // standing at the take-off: back off along the link, then run at it
+                if (upJump)
+                    st.upjumpTries++; // an up jump's run never comes either: after UPJUMP_TRIES of them, jump anyway (below)
+                else
+                    st.runupTries++;  // after RUNUP_TRIES of them the run never comes: jump at what it has (below)
                 static int reports = 0;
                 if (reports++ < 40)
-                    Log("bot %d backs off for a run-up (%.0f u/s, the jump wants %.0f) at (%.0f %.0f %.0f)", st.slot, speed, need,
-                        pos.x, pos.y, pos.z);
+                    Log("bot %d backs off for a run-up (%s, %.0f u/s, the jump wants %.0f) at (%.0f %.0f %.0f)", st.slot,
+                        upJump ? "an up jump" : "a long jump", speed, need, pos.x, pos.y, pos.z);
             }
             if (now < st.runupUntil && now >= st.runupUntil - 1.0f)
             {
@@ -9295,9 +9316,14 @@ static void NavTraverse(void* bot, BotState& st, float* aim, float& fwd, float& 
             }
             bool takeoff;
             if (upJump)
-                // at the near point (or just past it, on the way), or against the ledge it leads up to
+            {
+                // at the near point (or just past it, on the way), or against the ledge it leads up to. A high ledge is
+                // jumped from closer: the 72 u ledge rule let bots leap from a distance at walking speed and fall short of
+                // the top (the pillar step), so the farther the rise, the tighter the take-off has to be
+                float ledgeReach = rise > 40.0f ? 40.0f : 72.0f;
                 takeoff = Len2D(ap) < 32.0f || (along > 0.0f && along < abl * 0.5f && Len2D(ap) < 80.0f) ||
-                          (wp.z > feet.z + 16.0f && Len2D(wp - pos) < 72.0f);
+                          (wp.z > feet.z + 16.0f && Len2D(wp - pos) < ledgeReach);
+            }
             else
             {
                 // across or down: at the edge (no floor just ahead), or once past the take-off point. Jumping 32 u early,
@@ -9309,6 +9335,11 @@ static void NavTraverse(void* bot, BotState& st, float* aim, float& fwd, float& 
             }
             if (now - st.leapAt > 6.0f || now < st.leapAt)
                 st.leapTries = 0;
+            if (now - st.runupUntil > 5.0f)
+            {
+                st.runupTries = 0;   // no backing off for a while: it has moved on, the count is for the next link
+                st.upjumpTries = 0;
+            }
             if (takeoff && !upJump && st.leapTries < LEAP_TRIES && LeapMisses(bot, pos, feet, wp))
             {
                 static int reports = 0;
@@ -9324,8 +9355,21 @@ static void NavTraverse(void* bot, BotState& st, float* aim, float& fwd, float& 
                 buttons &= ~IN_JUMP;
                 return;
             }
-            if (takeoff && (upJump || need <= 0.0f || speed >= need * 0.8f))
+            // the speed gate has an escape like LEAP_TRIES does: RUNUP_TRIES of backing off without the run coming, it
+            // jumps at what it has. Pacing the lip at 21 u/s against a 190 demand forever was the worse outcome
+            // an up jump also asks whether its speed can actually carry it there: the reach at the speed it will take off
+            // with (its own if it is already fast enough, else the run's) — a bot that walks up to a narrow pillar top and
+            // jumps misses it and falls (the user: many bots, one road). After UPJUMP_TRIES of runs it jumps regardless
+            bool upJumpReach = true;
+            if (upJump && need > 0.0f)
             {
+                float reachSpeed = (std::max)(speed, (std::min)(need, maxSpeed));
+                upJumpReach = GoneJumpReach(reachSpeed, rise) + 12.0f >= abl || st.upjumpTries >= UPJUMP_TRIES;
+            }
+            if (takeoff && upJumpReach && (upJump || need <= 0.0f || speed >= need * 0.8f || st.runupTries >= RUNUP_TRIES))
+            {
+                st.runupTries = 0;
+                st.upjumpTries = 0;
                 NavJump(st, buttons, now, k.made ? "across a floor that went" : k.speed > 0.0f ? "where players jump" :
                         "along a drawn link", pos);
                 st.jumpLink = (flag - NAV_LINK_FLAG) / 2;
